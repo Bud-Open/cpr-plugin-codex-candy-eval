@@ -1,6 +1,6 @@
 [package]
 name = "codex-proxy-plugin-candy-eval"
-version = "1.16.9"
+version = "1.17.0"
 edition = "2021"
 rust-version = "1.99.1"
 

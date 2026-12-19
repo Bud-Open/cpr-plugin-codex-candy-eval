@@ -32,7 +32,7 @@ node "$root/tools/build-page.mjs" "$root"
   --resource-map "web=build/resources-$version/web" \
   --output-dir "$output"
 # Independently verify the official per-file digests and forbid external script resources.
-python3 - "$output" "$version" <<'PY'
+python3 - "$output" "$version" "$root/plugin.json" <<'PY'
 import hashlib,json,sys,tarfile
 from pathlib import Path
 folder=Path(sys.argv[1]); version=sys.argv[2]
@@ -40,6 +40,8 @@ package=folder/f'nmbb.codex-candy-eval-{version}-x86_64-unknown-linux-gnu.tar.gz
 with tarfile.open(package) as archive:
     manifest=json.load(archive.extractfile('plugin.json'))
     assert manifest['version']==version
+    source=json.loads(Path(sys.argv[3]).read_text())
+    assert manifest['engines']==source['engines']
     assert manifest['package']['protocolVersion']==7
     assert set(archive.getnames())=={'plugin.json',*manifest['package']['files']}
     assert not any(name.endswith('.js') for name in manifest['resources'])
