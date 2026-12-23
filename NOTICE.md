@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `cpa-plugin-codex-candy-eval`（Go/CGO 动态库插件） | https://github.com/haowang02/cpa-plugin-codex-candy-eval | MIT，Copyright (c) 2026 Hao Wang | 功能语义、判定规则、页面交互与题面口径的原型；本仓库为 CPR 平台用 Rust 重写，并在此基础上修改 |
 
-上游 MIT 许可与版权声明完整保留在根目录 [LICENSE](LICENSE)。
+上游 MIT 许可与版权声明完整保留在根目录 [LICENSE](LICENSE) 的 MIT 部分。自本次许可修订起，Bud-Open 拥有版权的原创贡献采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE）；上游与第三方材料继续遵循各自原许可，历史版本已经授予的许可继续有效。
 
 ## 二、随仓库分发的第三方数据与算法
 
