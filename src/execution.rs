@@ -1,6 +1,7 @@
 //! Two execution paths: native SDK for existing synchronous callers, and loopback HTTP
 //! with an instance-owned, single-account Key for jobs independent of any RPC scope.
 use crate::host_calls::{self, ModelAnswer, ModelError, ModelFailure};
+use crate::pelican::{Progress, Reader};
 use gateway_plugin_sdk::{client::HostClient, ErrorCode, PluginFault};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION},
@@ -31,6 +32,21 @@ pub trait ExecutionContext: StorageContext + Clone + Send + Sync + 'static {
         model: &str,
         body: &Value,
     ) -> impl Future<Output = Result<ModelAnswer, ModelError>> + Send;
+
+    fn execute_tracked(
+        &self,
+        account: &str,
+        provider: &str,
+        model: &str,
+        body: &Value,
+        progress: &Progress,
+    ) -> impl Future<Output = Result<ModelAnswer, ModelError>> + Send {
+        async move {
+            Reader::new(Some(progress))
+                .wait(self.execute(account, provider, model, body))
+                .await?
+        }
+    }
 }
 impl ExecutionContext for HostClient {
     async fn execute(
@@ -41,6 +57,17 @@ impl ExecutionContext for HostClient {
         body: &Value,
     ) -> Result<ModelAnswer, ModelError> {
         host_calls::execute_body(self, account, provider, model, body).await
+    }
+
+    async fn execute_tracked(
+        &self,
+        account: &str,
+        provider: &str,
+        model: &str,
+        body: &Value,
+        progress: &Progress,
+    ) -> Result<ModelAnswer, ModelError> {
+        host_calls::execute_observed(self, account, provider, model, body, Some(progress)).await
     }
 }
 
@@ -96,7 +123,6 @@ impl HttpExecutor {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(360))
             .build()
             .map_err(|_| invalid("无法初始化后台测试连接"))?;
         Ok(Self {
@@ -121,6 +147,29 @@ impl ExecutionContext for HttpExecutor {
         _model: &str,
         body: &Value,
     ) -> Result<ModelAnswer, ModelError> {
+        self.request(account, provider, body, None).await
+    }
+
+    async fn execute_tracked(
+        &self,
+        account: &str,
+        provider: &str,
+        _model: &str,
+        body: &Value,
+        progress: &Progress,
+    ) -> Result<ModelAnswer, ModelError> {
+        self.request(account, provider, body, Some(progress)).await
+    }
+}
+
+impl HttpExecutor {
+    async fn request(
+        &self,
+        account: &str,
+        provider: &str,
+        body: &Value,
+        progress: Option<&Progress>,
+    ) -> Result<ModelAnswer, ModelError> {
         if account != self.account || provider != self.provider {
             return Err(ModelError::other(
                 ModelFailure::Host,
@@ -128,14 +177,19 @@ impl ExecutionContext for HttpExecutor {
             ));
         }
         let started = Instant::now();
-        let mut response = self
+        let mut reader = Reader::new(progress);
+        let request = self
             .client
             .post(self.endpoint.clone())
             .header(AUTHORIZATION, self.authorization.clone())
-            .json(body)
-            .send()
-            .await
-            .map_err(network_error)?;
+            .json(body);
+        // 其他套件仍使用原 360 秒总时限。鹈鹕按有效模型增量刷新空闲期限。
+        let request = if progress.is_none() {
+            request.timeout(Duration::from_secs(360))
+        } else {
+            request
+        };
+        let mut response = reader.wait(request.send()).await?.map_err(network_error)?;
         let status = response.status();
         if !status.is_success() {
             // Do not copy CPR/upstream error bodies: these may contain credentials/URLs.
@@ -151,7 +205,11 @@ impl ExecutionContext for HttpExecutor {
             ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        while let Some(chunk) = reader
+            .wait(response.chunk())
+            .await?
+            .map_err(network_error)?
+        {
             if bytes.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
                 return Err(ModelError::other(
                     ModelFailure::Host,
@@ -159,6 +217,9 @@ impl ExecutionContext for HttpExecutor {
                 ));
             }
             bytes.extend_from_slice(&chunk);
+            if reader.observe(&bytes) {
+                break;
+            }
         }
         host_calls::parse_response(&bytes, started)
     }
@@ -204,5 +265,93 @@ mod tests {
         .unwrap();
         assert!(executor.authorization.is_sensitive());
         assert!(!format!("{:?}", executor.authorization).contains("fixture-only-key"));
+    }
+
+    // 使用真实回环 HTTP 和可控的单调时钟，验证原先的 180s、360s 两道时限都不会掐断长动画。
+    #[tokio::test]
+    async fn pelican_http_stream_lifetime() {
+        use crate::{model::Credential, pelican};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::{advance, pause, resume, timeout},
+        };
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = endpoint(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let executor =
+            HttpExecutor::new(url, "fixture".into(), "openai".into(), "sample".into()).unwrap();
+        let credential: Credential = serde_json::from_value(serde_json::json!({
+            "id":"fixture", "provider":"openai", "name":"sample", "source":"sample"
+        }))
+        .unwrap();
+        let run = Progress::new("fixture-model");
+        let observed = run.clone();
+        let task = tokio::spawn(async move {
+            pelican::evaluate_tracked(&executor, &credential, "fixture-model", "low", &observed)
+                .await
+        });
+        let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut buf = [0; 4096];
+            let mut request = Vec::new();
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0 && request.len() < 1024 * 1024);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if serde_json::from_slice::<Value>(&request[end + 4..]).is_ok() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        for (count, text) in ["<svg>", "abc", "</svg>"].into_iter().enumerate() {
+            let event = serde_json::json!({"type":"response.output_text.delta","delta":text});
+            socket
+                .write_all(format!("data: {event}\n\n").as_bytes())
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(3), async {
+                while run.snapshot(false).output_chars != [5, 8, 14][count] {
+                    assert!(!task.is_finished());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            pause();
+            advance(Duration::from_secs(145)).await;
+            resume();
+        }
+        let event = serde_json::json!({"type":"response.completed","response":{
+            "status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"<svg>abc</svg>"}]}]
+        }});
+        socket
+            .write_all(format!("data: {event}\n\n").as_bytes())
+            .await
+            .unwrap();
+        // 即使 HTTP 尚未关闭，已收到终态也应能返回。
+        let result = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.error.is_empty());
+        assert_eq!(result.html, "<svg>abc</svg>");
+        assert!(result.duration_ms >= 435_000);
+        assert_eq!(run.snapshot(false).phase, "saving");
     }
 }

@@ -85,6 +85,7 @@ pub async fn submit(
         request.effort.trim().to_owned()
     };
     for (credential, lease, executor) in prepared {
+        let mut pelican_progress = None;
         match path {
             "api/run" => {
                 state
@@ -97,7 +98,9 @@ pub async fn submit(
                     )
                     .await
             }
-            "api/pelican/run" => state.set_pelican_running(&credential.id, true).await,
+            "api/pelican/run" => {
+                pelican_progress = Some(state.begin_pelican(&credential.id, &model).await);
+            }
             "api/modeltrace/run" => {
                 state
                     .set_trace_running(
@@ -160,10 +163,11 @@ pub async fn submit(
                     }
                 }
                 "api/pelican/run" => {
+                    let progress = pelican_progress.expect("initialized pelican task");
                     let record = tokio::select! {
                         biased;
                         _ = lease.cancelled() => None,
-                        record = pelican::evaluate(&executor, &credential, &model, &effort) => Some(record),
+                        record = pelican::evaluate_tracked(&executor, &credential, &model, &effort, &progress) => Some(record),
                     };
                     if let Some(record) = record {
                         state.push_pelican(&executor, &credential.id, record).await;

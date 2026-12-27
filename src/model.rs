@@ -121,6 +121,16 @@ pub struct TraceProgress {
     pub concurrency: u32,
 }
 
+/// 只在鹈鹕任务存活时返回，不改变持久化记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PelicanProgress {
+    pub model: String,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub idle_ms: u64,
+    pub output_chars: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialView {
     #[serde(flatten)]
@@ -130,6 +140,8 @@ pub struct CredentialView {
     pub results: Vec<CandyResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pelican_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pelican_progress: Option<PelicanProgress>,
     pub pelicans: Vec<PelicanResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint_running: Option<FingerprintProgress>,

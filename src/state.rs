@@ -15,6 +15,7 @@ use crate::execution::StorageContext;
 use crate::fingerprint::FingerprintResult;
 use crate::model::*;
 use crate::modeltrace::TraceResult;
+use crate::pelican::Progress;
 use crate::storage::{self, HostStore};
 
 pub const STATE_NAMESPACE: &str = "candy-eval";
@@ -30,7 +31,7 @@ struct Inner {
     fingerprints: BTreeMap<String, Vec<FingerprintResult>>,
     traces: BTreeMap<String, Vec<TraceResult>>,
     running: BTreeMap<String, RunProgress>,
-    pelican_running: BTreeSet<String>,
+    pelican_running: BTreeMap<String, Progress>,
     fingerprint_running: BTreeMap<String, FingerprintProgress>,
     trace_running: BTreeMap<String, TraceProgress>,
     /// 活跃执行者的所有权标记；取得标记与忙碌判断在同一写锁内完成。
@@ -138,7 +139,7 @@ impl StateManager {
         let mut inner = self.inner.write().await;
         if inner.leases.contains_key(id)
             || inner.running.contains_key(id)
-            || inner.pelican_running.contains(id)
+            || inner.pelican_running.contains_key(id)
             || inner.fingerprint_running.contains_key(id)
             || inner.trace_running.contains_key(id)
         {
@@ -295,7 +296,11 @@ impl StateManager {
                     credential: credential.clone(),
                     running: inner.running.get(id).copied(),
                     results: inner.results.get(id).cloned().unwrap_or_default(),
-                    pelican_running: inner.pelican_running.contains(id).then_some(true),
+                    pelican_running: inner.pelican_running.contains_key(id).then_some(true),
+                    pelican_progress: inner
+                        .pelican_running
+                        .get(id)
+                        .map(|p| p.snapshot(inner.cancelled.contains(id))),
                     pelicans: inner
                         .pelicans
                         .get(id)
@@ -341,10 +346,23 @@ impl StateManager {
         }
     }
 
+    pub(crate) async fn begin_pelican(&self, id: &str, model: &str) -> Progress {
+        let progress = Progress::new(model);
+        self.inner
+            .write()
+            .await
+            .pelican_running
+            .insert(id.to_owned(), progress.clone());
+        progress
+    }
+
     pub async fn set_pelican_running(&self, id: &str, running: bool) {
         let mut inner = self.inner.write().await;
         if running {
-            inner.pelican_running.insert(id.to_owned());
+            inner
+                .pelican_running
+                .entry(id.to_owned())
+                .or_insert_with(|| Progress::new(""));
         } else {
             inner.pelican_running.remove(id);
         }
@@ -482,7 +500,7 @@ impl StateManager {
         let inner = self.inner.read().await;
         inner.leases.contains_key(id)
             || inner.running.contains_key(id)
-            || inner.pelican_running.contains(id)
+            || inner.pelican_running.contains_key(id)
             || inner.fingerprint_running.contains_key(id)
             || inner.trace_running.contains_key(id)
     }

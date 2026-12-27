@@ -20,6 +20,14 @@ pub struct LocalModel {
 
 impl LocalModel {
     pub async fn new() -> Self {
+        Self::serve(None).await
+    }
+
+    pub async fn pelican(complete: bool) -> Self {
+        Self::serve(Some(complete)).await
+    }
+
+    async fn serve(pelican: Option<bool>) -> Self {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -56,6 +64,22 @@ impl LocalModel {
                             }
                             let request: serde_json::Value = serde_json::from_slice(&bytes[body_start..body_start+length]).unwrap();
                             assert_eq!(request["model"], "gpt-6.1-sol");
+                    if let Some(complete) = pelican {
+                        let delta = serde_json::json!({"type":"response.output_text.delta","delta":"<svg>鹈鹕"});
+                        let early = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {delta}\n\n");
+                        socket.write_all(early.as_bytes()).await.unwrap();
+                        started.fetch_add(1, Ordering::SeqCst);
+                        release.acquire().await.unwrap().forget();
+                        if complete {
+                            let event = serde_json::json!({"type":"response.completed","response":{
+                                "status":"completed","output":[{"type":"message","content":[
+                                    {"type":"output_text","text":"<svg>鹈鹕</svg>"}
+                                ]}]
+                            }});
+                            let _ = socket.write_all(format!("data: {event}\n\n").as_bytes()).await;
+                        }
+                        return;
+                    }
                             started.fetch_add(1, Ordering::SeqCst);
                             release.acquire().await.unwrap().forget();
                             let numbers = (1..=355).cycle().take(4096).map(|n|n.to_string()).collect::<Vec<_>>().join(",");

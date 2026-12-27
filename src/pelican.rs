@@ -2,9 +2,12 @@
 //!
 //! 移植自 cpa-plugin-codex-candy-eval 的 internal/plugin/pelican.go。
 
+mod progress;
+
 use crate::execution::ExecutionContext;
-use crate::host_calls::execute_probe;
 use crate::model::{append_recent, Credential, PelicanResult, PELICAN_MAX_HTML};
+pub use progress::Progress;
+pub(crate) use progress::Reader;
 
 pub const PELICAN_PROMPT: &str =
     "不使用任何工具，也不要创建或修改文件，直接在回复中完成以下任务：\n\n\
@@ -16,6 +19,16 @@ pub async fn evaluate(
     credential: &Credential,
     model: &str,
     effort: &str,
+) -> PelicanResult {
+    evaluate_tracked(host, credential, model, effort, &Progress::new(model)).await
+}
+
+pub(crate) async fn evaluate_tracked(
+    host: &impl ExecutionContext,
+    credential: &Credential,
+    model: &str,
+    effort: &str,
+    progress: &Progress,
 ) -> PelicanResult {
     let now = chrono::Utc::now();
     let mut result = PelicanResult {
@@ -32,18 +45,20 @@ pub async fn evaluate(
         duration_ms: 0,
     };
 
-    match execute_probe(
-        host,
-        &credential.id,
-        &credential.provider,
-        model,
-        effort,
-        PELICAN_PROMPT,
-    )
-    .await
-    {
-        (Ok(answer), _) => {
-            result.duration_ms = answer.elapsed.as_millis() as i64;
+    // 一次点击只提交一次生成请求。长动画不适用短题的固定时限和自动重试。
+    let turn = crate::codex::codex_turn(&credential.id, model, effort, PELICAN_PROMPT);
+    let answer = host
+        .execute_tracked(
+            &credential.id,
+            &credential.provider,
+            model,
+            &turn.body,
+            progress,
+        )
+        .await;
+    result.duration_ms = progress.saving(answer.as_ref().ok().map(|a| a.text.as_str()));
+    match answer {
+        Ok(answer) => {
             result.input_tokens = answer.input_tokens;
             result.output_tokens = answer.output_tokens;
             result.reasoning_tokens = answer.reasoning_tokens;
@@ -56,7 +71,7 @@ pub async fn evaluate(
                 result.html = html;
             }
         }
-        (Err(error), _) => result.error = crate::host_calls::truncate(&error.message, 500),
+        Err(error) => result.error = crate::host_calls::truncate(&error.message, 500),
     }
     result
 }
@@ -170,5 +185,45 @@ mod tests {
     fn keeps_multiline_body() {
         let answer = "```html\n<html>\n<body>hi</body>\n</html>\n```";
         assert_eq!(extract_html(answer), "<html>\n<body>hi</body>\n</html>");
+    }
+
+    #[derive(Clone, Default)]
+    struct BrokenStream(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::execution::StorageContext for BrokenStream {
+        fn storage_host(&self) -> Option<&gateway_plugin_sdk::client::HostClient> {
+            None
+        }
+    }
+
+    impl ExecutionContext for BrokenStream {
+        async fn execute(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<crate::host_calls::ModelAnswer, crate::host_calls::ModelError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            Err(crate::host_calls::ModelError::other(
+                crate::host_calls::ModelFailure::Host,
+                "连接中断",
+            ))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_records_time_once() {
+        let host = BrokenStream::default();
+        let credential = serde_json::from_value(serde_json::json!({
+            "id":"fixture", "provider":"openai", "name":"fixture", "source":"fixture"
+        }))
+        .unwrap();
+        let result = evaluate(&host, &credential, "fixture-model", "low").await;
+        assert_eq!(host.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(result.error, "连接中断");
+        assert!(result.duration_ms >= 12_000);
+        assert!(result.html.is_empty());
     }
 }

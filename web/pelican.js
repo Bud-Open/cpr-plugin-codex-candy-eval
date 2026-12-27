@@ -40,7 +40,6 @@ const PREVIEW_FREEZE = `<script>addEventListener("load", () => requestAnimationF
   window.requestAnimationFrame = window.setTimeout = window.setInterval = () => 0;
 }, 1000)));<\/script>`;
 function pelicanPreview(credentialID, r) {
-  if (r.error) return `<div class="preview" data-tip="${esc(r.error)}">${icon(STATUS_ICONS[plKind(r)])}</div>`;
   const page = pelicanPage(credentialID, r.id);
   if (page instanceof Error) return `<div class="preview" data-tip="${esc("动画加载失败：" + page.message)}">${icon("circle-alert")}</div>`;
   return `<div class="preview">${page === undefined ? icon("loader-circle", "spin") : pelicanFrame(page + PREVIEW_FREEZE)}
@@ -48,17 +47,61 @@ function pelicanPreview(credentialID, r) {
 }
 
 function pelicanHistory(a, r) {
-  return historyCard(r, r.error ? `${plVerdict(r)}<span class="${r.skipped ? "meta" : "detail-warning"}">${esc(r.error)}</span>` : pelicanPreview(a.id, r));
+  // 旧版失败记录的零耗时表示没有计时，不应显示成 0.0s。
+  const record = r.error && !r.duration_ms ? { ...r, duration_ms: null } : r;
+  return historyCard(record, r.error ? `${plVerdict(r)}<span class="${r.skipped ? "meta" : "detail-warning"}">${esc(r.error)}</span>` : pelicanPreview(a.id, r));
+}
+
+const PL_PHASES = {
+  waiting: "等待模型输出", thinking: "模型正在推理", writing: "正在生成动画",
+  saving: "正在保存结果", cancelling: "正在停止",
+};
+const plClockBases = new WeakMap();
+let plClockTimer = null;
+
+function pelicanTime(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return [Math.floor(seconds / 60), seconds % 60].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+// 服务器提供已用时间，本地只在两次状态刷新之间走秒；切换页面后不从零开始。
+function pelicanClock(p) {
+  if (!Number.isFinite(p.elapsed_ms)) return "";
+  if (!plClockBases.has(p)) plClockBases.set(p, performance.now() - p.elapsed_ms);
+  const start = plClockBases.get(p);
+  return `<span class="pl-clock mono" role="timer" aria-label="已用时间" data-pl-start="${start}">${pelicanTime(performance.now() - start)}</span>`;
+}
+
+function pelicanActivity(p) {
+  const phase = Object.hasOwn(PL_PHASES, p.phase) ? PL_PHASES[p.phase] : "正在测试";
+  const stalled = (p.phase === "writing" || p.phase === "thinking") && p.idle_ms >= 15000;
+  const detail = stalled ? `<div class="pl-idle">${Math.floor(p.idle_ms / 1000)} 秒未收到新内容</div>` : "";
+  return resultOutcome({
+    tone: "pl-live", symbol: "loader-circle",
+    titleHTML: `<span role="status">${phase}</span>${pelicanClock(p)}`,
+    progressHTML: `<div class="pl-model mono">${esc(p.model || "")}</div>${detail}`,
+  });
+}
+
+function pelicanOutput(p) {
+  if (!Number.isSafeInteger(p.output_chars)) return '<span class="none">—</span>';
+  return `<div class="pl-output"><span>已收正文</span><strong class="mono">${fmtNum(p.output_chars)}</strong><span>字符</span></div>`;
 }
 
 function renderPelicanRow(a) {
   const history = a.pelicans || [], last = history.at(-1);
-  const button = a.pelican_running
-    ? `<button class="btn ghost" type="button" data-pl-cancel="${esc(a.id)}" data-tip="停止后台测试">${icon("square")}停止</button>`
-    : collectionButton("pl", a, null, "测试");
+  const active = a.pelican_running ? (a.pelican_progress || {}) : null;
+  const failed = last?.error && !last.skipped;
+  const result = active ? pelicanActivity(active)
+    : failed ? `<div class="latest-top">${plVerdict(last)}${modelMeta(last)}</div>
+        <div class="pl-error detail-warning">${esc(last.error)}</div>
+        ${last.duration_ms > 0 ? metric("clock", "耗时", pelicanTime(last.duration_ms)) : ""}`
+    : latestResult(last, plVerdict);
   return credentialRow({
-    type: "pl", credential: a, selected: plSelected.has(a.id), open: plExpanded.has(a.id), selectable: runnable("pl-", a), button,
-    result: latestResult(last, plVerdict), tested: !!last, meta: last ? pelicanPreview(a.id, last) : `<span class="none">—</span>`,
+    type: "pl", credential: a, selected: plSelected.has(a.id), open: plExpanded.has(a.id), selectable: runnable("pl-", a),
+    button: collectionButton("pl", a, active, "测试"),
+    result, tested: !!(last || active),
+    meta: active ? pelicanOutput(active) : last && !last.error ? pelicanPreview(a.id, last) : `<span class="none pl-empty">—</span>`,
     history: () => [...history].reverse().map((r) => pelicanHistory(a, r)).join(""),
   });
 }
@@ -67,6 +110,17 @@ function renderPelican() {
   renderSelection("pl-", plSelected, "测试");
   $("pl-clear").disabled = pending || !credentials.some((a) => a.pelicans?.length);
   renderList("pl-", renderPelicanRow);
+  const rows = $("pl-rows");
+  if (!rows.querySelector("[data-pl-start]")) {
+    clearInterval(plClockTimer);
+    plClockTimer = null;
+  } else if (plClockTimer === null) {
+    plClockTimer = setInterval(() => {
+      for (const clock of rows.querySelectorAll("[data-pl-start]")) {
+        clock.textContent = pelicanTime(performance.now() - Number(clock.dataset.plStart));
+      }
+    }, 1000);
+  }
 }
 
 function runPelican(body) {

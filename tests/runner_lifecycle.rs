@@ -606,3 +606,129 @@ async fn maintenance_with_hourly_disabled_never_submits_a_model_request() {
     assert!(state["hourly_candy"]["last_started_at"].is_null());
     assert_eq!(server.request_count(), 0);
 }
+
+#[tokio::test]
+async fn pelican_progress_and_history() {
+    for complete in [true, false] {
+        let server = LocalModel::pelican(complete).await;
+        let mut f = Fixture::configured(json!({"api_base_url":server.base})).await;
+        f.call(
+            1,
+            "api/pelican/run",
+            Some(json!({"model":"gpt-6.1-sol","all":true})),
+            true,
+            5000,
+        )
+        .await;
+        assert_eq!(f.reply(1).await.0, 202);
+        server.wait_started(1).await;
+
+        let mut call_id = 1;
+        let active = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                call_id += 2;
+                let row = f.running(call_id).await;
+                if row["pelican_progress"]["phase"] == "writing" {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(active["pelican_running"], true);
+        assert_eq!(active["pelican_progress"]["output_chars"], 7);
+        assert!(active["pelican_progress"]["elapsed_ms"].is_number());
+        assert!(active["pelicans"].as_array().unwrap().is_empty());
+        assert!(!active.to_string().contains("<svg>"));
+
+        server.release.add_permits(1);
+        let done = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                call_id += 2;
+                let row = f.running(call_id).await;
+                if row["pelican_running"].is_null() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.request_count(), 1);
+        assert!(done["pelican_progress"].is_null());
+        assert_eq!(done["pelicans"].as_array().unwrap().len(), 1);
+        let record = &done["pelicans"][0];
+        assert!(record["html"].is_null());
+        assert!(record["duration_ms"].as_i64().unwrap() > 0);
+        if complete {
+            assert!(record["error"].is_null());
+            call_id += 2;
+            let path = format!("api/pelican/record?id={}", record["id"].as_str().unwrap());
+            f.call(call_id, &path, None, false, 5000).await;
+            assert_eq!(f.reply(call_id).await.1["html"], "<svg>鹈鹕</svg>");
+        } else {
+            assert!(record["error"].as_str().unwrap().contains("中断"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pelican_sdk_shows_progress() {
+    use gateway_plugin_sdk::call::{
+        host::ModelEventBatch,
+        model::{ExecutionEvent, WireEvent, WirePayload},
+    };
+    let mut f = Fixture::new().await;
+    f.call(
+        1,
+        "api/pelican/run",
+        Some(json!({"model":"gpt-6.1-sol","all":true})),
+        false,
+        5000,
+    )
+    .await;
+    for (index, event) in [
+        json!({"type":"response.output_text.delta","delta":"<svg>"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[{
+            "type":"message","content":[{"type":"output_text","text":"<svg></svg>"}]
+        }]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        while f.held_reads.is_empty() {
+            f.pump().await;
+        }
+        let id = f.held_reads.pop().unwrap();
+        if index == 1 {
+            let row = f.running(3).await;
+            assert_eq!(row["pelican_progress"]["output_chars"], 5);
+            assert_eq!(row["pelican_running"], true);
+        }
+        let payload = ModelEventBatch {
+            events: vec![ExecutionEvent::wire(WireEvent {
+                protocol: "openai".into(),
+                payload: WirePayload::RawSse {
+                    frame: format!("data: {event}\n\n").into_bytes(),
+                },
+            })],
+        }
+        .encode()
+        .unwrap();
+        f.send(
+            Message::Result {
+                id,
+                result: json!({"events":1,"end":index==1}),
+            },
+            payload,
+        )
+        .await;
+    }
+    assert_eq!(f.reply(1).await.0, 200);
+    let row = f.running(5).await;
+    assert!(row["pelican_progress"].is_null());
+    assert!(row["pelicans"][0]["error"].is_null());
+    assert_eq!(row["pelicans"].as_array().unwrap().len(), 1);
+    assert_eq!(f.executions, 1);
+}

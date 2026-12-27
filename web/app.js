@@ -515,7 +515,7 @@ function initializeLayout() {
   $("candy-credentials").innerHTML = credentialCard("", "糖果测试", ["凭证", "最近一次", "正确率", "最近 20 次"]);
   $("fp-credentials").innerHTML = credentialCard("fp-", "指纹测试", ["凭证", "指纹结果", "模式", "测试时间"]);
   $("mt-credentials").innerHTML = credentialCard("mt-", "ModelTrace 测试", ["凭证", "归因结果", "测试模型", "测试时间"]);
-  $("pl-credentials").innerHTML = credentialCard("pl-", "鹈鹕测试", ["凭证", "最近一次", "动画"]);
+  $("pl-credentials").innerHTML = credentialCard("pl-", "鹈鹕测试", ["凭证", "测试状态", "输出"]);
   $("notifications").innerHTML = ["flash", "load-error", "catalog-error", "storage-error"].map((id) => `<div id="${id}" class="global-flash" role="alert" hidden><span class="notice-symbol" aria-hidden="true"></span><span class="notice-message"></span><button class="notice-close" type="button" aria-label="隐藏提示" data-tip>${icon("x")}</button></div>`).join("");
 }
 

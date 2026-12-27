@@ -542,11 +542,11 @@ async fn run_pelican(
             continue;
         };
         started += 1;
-        state.set_pelican_running(&credential.id, true).await;
+        let progress = state.begin_pelican(&credential.id, &model).await;
         let record = tokio::select! {
             biased;
             _ = lease.cancelled() => None,
-            record = pelican::evaluate(host, &credential, &model, &effort) => Some(record),
+            record = pelican::evaluate_tracked(host, &credential, &model, &effort, &progress) => Some(record),
         };
         if let Some(record) = record {
             state.push_pelican(host, &credential.id, record).await;

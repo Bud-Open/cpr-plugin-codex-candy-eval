@@ -403,6 +403,33 @@ for (const queued of [false, true]) {
   check(!flash().includes("跳过") && !flash().includes("仍会尝试"), `${route} 完成后仍包含空数组的伪警告`);
 }
 }
+// 运行中的鹈鹕不能继续展示上次的失败状态，也不能把推理内容当作正文。
+const oldPelican = { id: "pl-old", model: "fixture", error: "旧任务未生成", duration_ms: 0, time: new Date().toISOString() };
+const plProgress = { model: "fixture<demo>", phase: "waiting", elapsed_ms: 65000, idle_ms: 65000, output_chars: 0 };
+mockRunning = { pelican_running: true, pelican_progress: plProgress, pelicans: [oldPelican] };
+await dom.window.eval("load()");
+const plRows = $("pl-rows");
+check(plRows.textContent.includes("等待模型输出") && !plRows.textContent.includes("未生成"), "活动行必须显示本轮进度而不是上次结果");
+check(plRows.textContent.includes("01:05") && plRows.textContent.includes("fixture<demo>") && !plRows.querySelector("demo"), "用时和转义后的模型名必须可见");
+check(!plRows.querySelector("iframe") && !plRows.querySelector("progress"), "运行中不能展示旧动画或虚构进度比例");
+const firstTick = plRows.querySelector("[role=timer]")?.textContent;
+await until(() => plRows.querySelector("[role=timer]")?.textContent !== firstTick, "两次状态刷新间，运行计时应继续");
+for (const [phase, label] of [["thinking", "模型正在推理"], ["writing", "正在生成动画"], ["saving", "正在保存结果"], ["cancelling", "正在停止"]]) {
+  Object.assign(plProgress, {phase, elapsed_ms: 252000, idle_ms: 18000, output_chars: phase === "thinking" ? 0 : 12345});
+  await dom.window.eval("load()");
+  check(plRows.textContent.includes(label), "鹈鹕阶段缺失：" + phase);
+  if (phase === "writing") {
+    check(plRows.textContent.includes("12,345") && plRows.textContent.includes("18 秒未收到新内容"), "应显示真实的正文字符数和停滞时长");
+    check(!plRows.querySelector("[data-pl-cancel]")?.disabled, "有输出时也可以停止");
+  }
+  if (phase === "cancelling") check(plRows.querySelector("[data-pl-cancel]")?.disabled, "正在停止时不可重复提交");
+}
+mockRunning = { pelicans: [{...oldPelican, error: "连接中断", duration_ms: 184000}] };
+await dom.window.eval("load()");
+check(plRows.textContent.includes("连接中断") && plRows.textContent.includes("03:04"), "失败原因和实际耗时应直接可见");
+check(!plRows.querySelector(".pl-live") && dom.window.eval("plClockTimer === null"), "任务结束后必须停止计时");
+mockRunning = {};
+
 for (const [field,value,type,path] of [["running",{done:0,total:1},"candy","api/cancel"],["pelican_running",true,"pl","api/pelican/cancel"],["fingerprint_running",{done:0,total:1},"fp","api/fingerprint/cancel"],["modeltrace_running",{done:0,total:1},"mt","api/modeltrace/cancel"]]) {
   mockRunning = {[field]:value};
   await dom.window.eval('load()');

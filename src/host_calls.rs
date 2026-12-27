@@ -1,5 +1,6 @@
 //! 宿主回调封装：账号事实、模型目录、状态持久化与按账号执行的模型流式调用。
 
+use crate::pelican::{Progress, Reader};
 use std::time::{Duration, Instant};
 
 use gateway_plugin_sdk::{
@@ -258,12 +259,29 @@ pub async fn execute_body(
     model: &str,
     body: &serde_json::Value,
 ) -> Result<ModelAnswer, ModelError> {
+    execute_observed(host, account_id, provider, model, body, None).await
+}
+
+pub(crate) async fn execute_observed(
+    host: &HostClient,
+    account_id: &str,
+    provider: &str,
+    model: &str,
+    body: &serde_json::Value,
+    progress: Option<&Progress>,
+) -> Result<ModelAnswer, ModelError> {
+    let reader = Reader::new(progress);
     let body = serde_json::to_vec(body)
         .map_err(|_| ModelError::other(ModelFailure::Host, "请求载荷无法序列化"))?;
     let started = Instant::now();
 
     let request = ModelExecuteRequest {
-        client_key_id: Some(execution_key(host).await.map_err(ModelError::host)?),
+        client_key_id: Some(
+            reader
+                .wait(execution_key(host))
+                .await?
+                .map_err(ModelError::host)?,
+        ),
         model: model.to_owned(),
         protocol: OPENAI_PROTOCOL.to_owned(),
         operation: ModelOperation::Generate,
@@ -272,12 +290,17 @@ pub async fn execute_body(
         previous_response_id: None,
     };
     // 流式路径：取得流句柄后逐块读取到终态。
-    let (stream_result, _): (ModelStreamResult, Vec<u8>) =
-        call_with_payload(host, "host.model.execute_stream", &request, body)
-            .await
-            .map_err(ModelError::host)?;
+    let (stream_result, _): (ModelStreamResult, Vec<u8>) = reader
+        .wait(call_with_payload(
+            host,
+            "host.model.execute_stream",
+            &request,
+            body,
+        ))
+        .await?
+        .map_err(ModelError::host)?;
 
-    let answer = read_stream(host, &stream_result.stream, started).await;
+    let answer = read_stream(host, &stream_result.stream, started, progress).await;
     let _ = close_stream(host, &stream_result.stream).await;
     answer
 }
@@ -321,20 +344,25 @@ async fn read_stream(
     host: &HostClient,
     stream: &str,
     started: Instant,
+    progress: Option<&Progress>,
 ) -> Result<ModelAnswer, ModelError> {
+    let mut reader = Reader::new(progress);
     let mut sse = Vec::new();
     let mut closed = false;
-    for _ in 0..4096 {
-        let reply = host
-            .call(
+    // 长动画可以有超过 4096 个增量，仍有字节预算与有效内容空闲期限。
+    let mut reads = 0usize;
+    while progress.is_some() || reads < 4096 {
+        reads += 1;
+        let reply = reader
+            .wait(host.call(
                 "host.model.stream_read",
                 serde_json::json!({
                     "stream": stream,
                     "maximum_bytes": STREAM_CHUNK_BYTES,
                 }),
                 Vec::new(),
-            )
-            .await
+            ))
+            .await?
             .map_err(|error| ModelError::host(SessionError::into_plugin_fault(error)))?;
         let result: ModelStreamReadResult = serde_json::from_value(reply.result)
             .map_err(|_| ModelError::other(ModelFailure::Host, "模型响应流返回了无效响应"))?;
@@ -351,7 +379,7 @@ async fn read_stream(
                 "模型响应超过读取上限，已中断",
             ));
         }
-        if result.end {
+        if reader.observe(&sse) || result.end {
             closed = true;
             break;
         }
@@ -446,6 +474,15 @@ struct ResponseBody {
     reasoning_tokens: i64,
 }
 
+/// 进度读取与终态解析必须按相同规则识别 Responses 事件。
+pub(crate) fn response_event(line: &str) -> Option<serde_json::Value> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str(data).ok()
+}
+
 /// 解析 Responses 事件流，返回最终回答；同时保留推理正文与用量。
 pub(crate) fn parse_response(sse: &[u8], started: Instant) -> Result<ModelAnswer, ModelError> {
     let text = String::from_utf8_lossy(sse);
@@ -455,15 +492,7 @@ pub(crate) fn parse_response(sse: &[u8], started: Instant) -> Result<ModelAnswer
     let mut final_seen = false;
 
     for line in text.lines() {
-        let line = line.trim();
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+        let Some(event) = response_event(line) else {
             continue;
         };
         match event

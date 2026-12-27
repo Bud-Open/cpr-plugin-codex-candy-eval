@@ -267,6 +267,19 @@ details.problem[open] summary .chev, .row.open .toggle .chev { transform: rotate
 .history-card .outcome { flex: 1; }
 .history-card .outcome-title { font-size: 13px; }
 
+/* 鹈鹕运行中：显示本轮状态，动画列在完成前只展示实际收到的字符数。 */
+.pl-live { --status-ink: var(--accent-ink); --status-bg: var(--accent-soft); }
+.pl-live .outcome-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.pl-clock { color: var(--muted); font-size: 13px; font-weight: 500; }
+.pl-model, .pl-idle, .pl-error { margin-top: 3px; font-size: 12px; overflow-wrap: anywhere; }
+.pl-model { color: var(--muted); }
+.pl-idle { color: var(--warning-ink); }
+.pl-output {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 5px; color: var(--muted); font-size: 12px;
+}
+.pl-output > :first-child { flex-basis: 100%; }
+.pl-output strong { color: var(--ink); font-size: 17px; font-weight: 600; }
+
 /* Pelican previews */
 /* A preview lays a page out in an 800×600 viewport and scales it by --preview-scale. */
 .preview {
@@ -386,6 +399,9 @@ dialog[open] { position: fixed; inset: auto; top: var(--dialog-top, 50%); left: 
   .row-meta > .switch { align-self: flex-end; margin-left: auto; }
   .row-meta > .switch::before { content: "启用"; }
   .row-meta > .marks { flex: 1; }
+  .pl-empty { display: none; }
+  .pl-output > :first-child { flex-basis: auto; }
+  .pl-output strong { font-size: 14px; }
   .credential-head { flex-wrap: wrap; row-gap: 10px; }
   .credential-enabled-filter { margin-right: auto; }
   .credential-filters { order: 1; flex-basis: 100%; }
