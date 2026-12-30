@@ -82,7 +82,7 @@ async fn run_contract(key_case: KeyCase) -> (Value, usize, bool) {
     let mut states = std::collections::BTreeMap::<String, Value>::new();
     let mut returned = false;
     let mut scheduling = [0usize; 3];
-    // v7 允许等待期间多轮挂起/恢复，进度由外层期限约束，不限制帧数
+    // 等待期间允许多轮挂起/恢复，进度由外层期限约束，不限制帧数
     loop {
         if record.is_some() && returned {
             break;

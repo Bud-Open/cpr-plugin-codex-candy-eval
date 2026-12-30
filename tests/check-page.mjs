@@ -21,6 +21,9 @@ const failures = [];
 const fail = (message) => failures.push(message);
 const check = (condition, message) => { if (!condition) fail(message); };
 
+const tooling = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+check(tooling.version === manifest.version, "package.json 与 plugin.json 的版本不一致");
+
 const PATH_SEGMENT = /^(?!\.{1,2}$)[\w.-]+$/u;
 const JAVASCRIPT = new Set(["application/ecmascript", "application/javascript", "text/ecmascript", "text/javascript"]);
 const mime = (value) => String(value).split(";")[0].trim().toLowerCase();
